@@ -1,4 +1,4 @@
-import { useState, useEffect, useMemo, useCallback } from 'react';
+import { useState, useEffect, useMemo, useCallback, useRef } from 'react';
 import { AnimatePresence, motion } from 'framer-motion';
 import {
   deleteInvestigation,
@@ -121,6 +121,39 @@ const DEMO_INVESTIGATION_DATA: InvestigationRecord = {
   updatedAt: new Date().toISOString(),
 };
 
+const GUEST_HISTORY_STORAGE_KEY = 'morphos_guest_history';
+const DEFAULT_QUESTION = 'Why is API latency increasing?';
+
+const EMPTY_ANALYTICS: AnalyticsState = {
+  totalInvestigations: 0,
+  completedInvestigations: 0,
+  averageConfidence: 0,
+  averageIterations: 0,
+  totalExperiments: 0,
+  completionRate: 0,
+  confidenceDistribution: { high: 0, medium: 0, low: 0 },
+  experimentOutcomes: { completed: 0, failed: 0, running: 0 },
+  investigationsOverTime: [],
+  iterationsPerInvestigation: [],
+};
+
+function loadGuestHistory(): InvestigationRecord[] {
+  try {
+    const saved = localStorage.getItem(GUEST_HISTORY_STORAGE_KEY);
+    if (saved) {
+      const parsed = JSON.parse(saved);
+      if (Array.isArray(parsed)) return parsed;
+    }
+  } catch {}
+  return [];
+}
+
+function saveGuestHistory(records: InvestigationRecord[]) {
+  try {
+    localStorage.setItem(GUEST_HISTORY_STORAGE_KEY, JSON.stringify(records));
+  } catch {}
+}
+
 function resolveRoute(path: string): {
   mode: 'landing' | 'workspace' | 'privacy' | 'terms' | '404';
   view?: ViewId;
@@ -171,40 +204,22 @@ export default function App() {
 
   // User & Auth State
   const [user, setUser] = useState<{ uid: string; email?: string | null } | null>(null);
+  // Mirrors the signed-in uid so async callbacks can tell whether the session changed while they were waiting.
+  const currentUidRef = useRef<string | null>(null);
   const [authModalOpen, setAuthModalOpen] = useState(false);
   const [authModalInitialMode, setAuthModalInitialMode] = useState<'login' | 'register'>('login');
   const [demoModalOpen, setDemoModalOpen] = useState(false);
   const [copilotOpen, setCopilotOpen] = useState(false);
 
   // Investigation Workspace State
-  const [question, setQuestion] = useState('Why is API latency increasing?');
+  const [question, setQuestion] = useState(DEFAULT_QUESTION);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [currentInvestigation, setCurrentInvestigation] = useState<InvestigationRecord | null>(null);
 
   // Firestore History & Analytics
-  const [history, setHistory] = useState<InvestigationRecord[]>(() => {
-    try {
-      const saved = localStorage.getItem('morphos_guest_history');
-      if (saved) {
-        const parsed = JSON.parse(saved);
-        if (Array.isArray(parsed)) return parsed;
-      }
-    } catch {}
-    return [];
-  });
-  const [analytics, setAnalytics] = useState<AnalyticsState>({
-    totalInvestigations: 0,
-    completedInvestigations: 0,
-    averageConfidence: 0,
-    averageIterations: 0,
-    totalExperiments: 0,
-    completionRate: 0,
-    confidenceDistribution: { high: 0, medium: 0, low: 0 },
-    experimentOutcomes: { completed: 0, failed: 0, running: 0 },
-    investigationsOverTime: [],
-    iterationsPerInvestigation: [],
-  });
+  const [history, setHistory] = useState<InvestigationRecord[]>(loadGuestHistory);
+  const [analytics, setAnalytics] = useState<AnalyticsState>(EMPTY_ANALYTICS);
 
   // Toasts
   const [toasts, setToasts] = useState<Array<{ id: number; message: string; type: 'success' | 'error' | 'info' }>>([]);
@@ -220,13 +235,28 @@ export default function App() {
   // Subscribe to Firebase Auth
   useEffect(() => {
     const unsubscribe = subscribeToAuth((nextUser) => {
+      currentUidRef.current = nextUser ? nextUser.uid : null;
       setUser(nextUser ? { uid: nextUser.uid, email: nextUser.email } : null);
     });
     return unsubscribe;
   }, []);
 
+  // Drop everything that belonged to the signed-in account and fall back to guest data.
+  const resetToGuestState = useCallback(() => {
+    setHistory(loadGuestHistory());
+    setAnalytics(EMPTY_ANALYTICS);
+    setCurrentInvestigation(null);
+    setQuestion(DEFAULT_QUESTION);
+    setError(null);
+    setCopilotOpen(false);
+    if (window.location.pathname.startsWith('/investigations/')) {
+      window.history.replaceState({}, '', '/investigations');
+    }
+  }, []);
+
   // Fetch History & Analytics when user is signed in
   const loadUserData = useCallback(async () => {
+    const requestedUid = currentUidRef.current;
     const token = await getCurrentUserToken();
     if (!token) return;
 
@@ -235,6 +265,9 @@ export default function App() {
         getInvestigations(token),
         getAnalytics(token),
       ]);
+
+      // The user signed out (or switched accounts) while the request was in flight.
+      if (!requestedUid || currentUidRef.current !== requestedUid) return;
 
       if (items.status === 'fulfilled' && Array.isArray(items.value)) {
         // Correctly set history even if empty list is returned
@@ -249,11 +282,20 @@ export default function App() {
     }
   }, []);
 
+  // Load account data on sign-in; wipe it on sign-out, including when the session expires.
+  const previousUidRef = useRef<string | null>(null);
   useEffect(() => {
-    if (user) {
+    const uid = user?.uid ?? null;
+    const previousUid = previousUidRef.current;
+    previousUidRef.current = uid;
+
+    if (previousUid && previousUid !== uid) {
+      resetToGuestState();
+    }
+    if (uid) {
       void loadUserData();
     }
-  }, [user, loadUserData]);
+  }, [user, loadUserData, resetToGuestState]);
 
   // URL Deep-linking handler
   useEffect(() => {
@@ -345,17 +387,13 @@ export default function App() {
     if (!token) {
       // Look up guest storage
       try {
-        const saved = localStorage.getItem('morphos_guest_history');
-        if (saved) {
-          const parsed: InvestigationRecord[] = JSON.parse(saved);
-          const found = parsed.find((item) => String(item.id) === id);
-          if (found) {
-            setCurrentInvestigation(found);
-            setAppMode('workspace');
-            setActiveWorkspaceView('investigations');
-            window.history.pushState({}, '', `/investigations/${id}`);
-            return;
-          }
+        const found = loadGuestHistory().find((item) => String(item.id) === id);
+        if (found) {
+          setCurrentInvestigation(found);
+          setAppMode('workspace');
+          setActiveWorkspaceView('investigations');
+          window.history.pushState({}, '', `/investigations/${id}`);
+          return;
         }
       } catch {}
       pushToast('Investigation record not found locally.', 'info');
@@ -400,8 +438,11 @@ export default function App() {
 
     // If user is authenticated, call the real backend POST /api/investigate
     if (token) {
+      const requestedUid = currentUidRef.current;
       try {
         const result = await investigate(trimmed, token);
+        // Don't surface the result if the account signed out while the investigation was running.
+        if (currentUidRef.current !== requestedUid) return;
         const finalRecord: InvestigationRecord = {
           ...result,
           id: result.id,
@@ -424,6 +465,7 @@ export default function App() {
         pushToast('Investigation completed successfully', 'success');
         void loadUserData();
       } catch (err: unknown) {
+        if (currentUidRef.current !== requestedUid) return;
         console.error('Backend investigation error, running local fallback:', err);
         trackEvent({ name: 'investigation_failed', reason: 'backend_error' });
         // Fallback to local domain engine if backend is offline or quota exceeded
@@ -441,11 +483,11 @@ export default function App() {
     setTimeout(() => {
       const newRecord = generateDomainInvestigation(promptText, undefined, true);
       setCurrentInvestigation(newRecord);
+      // Only guest runs belong in guest storage; a signed-in fallback run must not leak into it.
+      const isGuest = currentUidRef.current === null;
       setHistory((prev) => {
         const next = [newRecord, ...prev.filter((h) => h.id !== newRecord.id)];
-        try {
-          localStorage.setItem('morphos_guest_history', JSON.stringify(next));
-        } catch {}
+        if (isGuest) saveGuestHistory(next);
         return next;
       });
       setAppMode('workspace');
@@ -474,13 +516,15 @@ export default function App() {
         pushToast('Failed to delete on server, removing locally', 'info');
       }
     }
-    setHistory((prev) => {
-      const next = prev.filter((item) => String(item.id) !== id);
-      try {
-        localStorage.setItem('morphos_guest_history', JSON.stringify(next));
-      } catch {}
-      return next;
-    });
+    if (token) {
+      setHistory((prev) => prev.filter((item) => String(item.id) !== id));
+    } else {
+      setHistory((prev) => {
+        const next = prev.filter((item) => String(item.id) !== id);
+        saveGuestHistory(next);
+        return next;
+      });
+    }
     if (currentInvestigation && String(currentInvestigation.id) === id) {
       setCurrentInvestigation(null);
       setActiveWorkspaceView('overview');
@@ -543,8 +587,9 @@ Generated by MORPHOS — Autonomous AI Experimentation Platform
 
   const handleSignOut = async () => {
     await signOutUser();
+    currentUidRef.current = null;
     setUser(null);
-    setCurrentInvestigation(null);
+    resetToGuestState();
     pushToast('Signed out of session', 'info');
   };
 
